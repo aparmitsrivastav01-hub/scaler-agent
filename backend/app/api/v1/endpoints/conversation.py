@@ -11,6 +11,7 @@ from app.services.meko_context import MekoContextService
 from app.core.config import settings
 
 router = APIRouter()
+agent_router = APIRouter()
 
 
 def _retry_after_seconds(provider_error: dict) -> str | None:
@@ -140,3 +141,12 @@ async def chat(
         confidence=0.95,
         function_calls=result["function_calls"],
     )
+
+
+@agent_router.post("/message", response_model=ConversationResponse)
+async def agent_message(
+    request: ConversationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Compatibility alias for clients posting messages to /agent/message."""
+    return await chat(request, db)

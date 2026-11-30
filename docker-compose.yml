@@ -7,7 +7,7 @@ services:
       PORT: "8000"
       DATABASE_URL: sqlite+aiosqlite:////data/medsathi.db
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
       ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-EXAVItQu4vr4xnSDxMaL}
       GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}

@@ -77,7 +77,7 @@ class SpeechService:
             {"inlineData": {"mimeType": mime_type, "data": base64.b64encode(audio_data).decode("ascii")}},
         ]}]}
         try:
-            async with httpx.AsyncClient(timeout=35) as client:
+            async with httpx.AsyncClient(timeout=35, trust_env=False) as client:
                 response = await client.post(url, headers={"x-goog-api-key": settings.GEMINI_API_KEY}, json=payload)
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:

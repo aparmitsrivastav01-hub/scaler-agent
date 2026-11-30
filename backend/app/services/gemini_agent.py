@@ -210,10 +210,17 @@ a message or place an order. Include quantity only when the user gave or confirm
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_instruction}]},
                     "contents": contents,
+                    "generationConfig": {
+                        "thinkingConfig": {"thinkingLevel": "minimal"},
+                    },
                 }
                 if tool_config:
                     payload["tools"] = tool_config
-                async with httpx.AsyncClient(timeout=40) as client:
+                # The FastAPI process can inherit a dead process-level proxy
+                # (for example, 127.0.0.1:9) even when Windows is configured
+                # for direct access. Gemini connectivity was verified directly,
+                # so bypass environment proxies for this provider request only.
+                async with httpx.AsyncClient(timeout=40, trust_env=False) as client:
                     response = await client.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent",
                         headers={"x-goog-api-key": settings.GEMINI_API_KEY},
@@ -229,6 +236,8 @@ a message or place an order. Include quantity only when the user gave or confirm
                 calls = [part["functionCall"] for part in parts if "functionCall" in part]
                 if not calls:
                     break
+                # Keep the model's returned parts intact; Gemini 3 carries
+                # thought_signature metadata on function-call parts.
                 contents.append(candidate_content)
                 function_response_parts = []
                 for call in calls:
