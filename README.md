@@ -79,6 +79,8 @@ Vercel serves the app over HTTPS, which allows browser microphone permission pro
 - Geoapify receives a location only after browser permission or manual address submission. Search begins at 5 km and may expand to 10 km if it finds too few results.
 - WhatsApp creates a prefilled `wa.me` link only after confirmation. The user reviews the message and presses Send; the backend never sends an order.
 
+Gemini's most recent live conversation/STT checks reached Google's free-tier daily request limit. `/health/diagnostics` reports Gemini as `not tested`, `active`, or `degraded` based on the last request in the current process. Do not call the conversational feature production-ready until a real post-deploy Gemini request succeeds.
+
 ## Environment variables
 
 `.env.example` documents the backend's current variable names. `frontend/.env.example` is only for local Vite development. Never commit `.env`, SQLite files, or provider credentials.

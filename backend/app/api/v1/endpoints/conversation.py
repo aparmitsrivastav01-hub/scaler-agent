@@ -109,7 +109,9 @@ async def chat(
             provider_error = {}
             provider_message = ""
         if exc.response.status_code == 429:
-            retry_after = _retry_after_seconds(provider_error)
+            provider_header = exc.response.headers.get("Retry-After", "").strip()
+            retry_after = provider_header if re.fullmatch(r"\d+", provider_header) else None
+            retry_after = retry_after or _retry_after_seconds(provider_error)
             headers = {"Retry-After": retry_after} if retry_after else None
             raise HTTPException(
                 status_code=429,
