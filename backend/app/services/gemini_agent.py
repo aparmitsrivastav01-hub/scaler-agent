@@ -3,6 +3,18 @@ import httpx
 from app.core.config import secret_is_configured, settings
 from app.schemas.medicine import MedicineDetailResponse
 
+_gemini_runtime_status = "not tested"
+
+
+def get_gemini_runtime_status() -> str:
+    """Return the status of the last Gemini conversation request in this process."""
+    return _gemini_runtime_status
+
+
+def set_gemini_runtime_status(status: str) -> None:
+    global _gemini_runtime_status
+    _gemini_runtime_status = status
+
 
 class GeminiAgent:
     """Central Gemini agent with function calling for MedSathi."""
@@ -96,69 +108,47 @@ class GeminiAgent:
                 }
             },
             {
+                "name": "get_user_location",
+                "description": "Return browser-authorized coordinates for this conversation. Never infer or fabricate a location.",
+                "parameters": {"type": "object", "properties": {}}
+            },
+            {
                 "name": "find_nearby_pharmacies",
-                "description": "Find nearby pharmacies using user location",
+                "description": "Find nearby pharmacies using the authorized user location. Ask for generic or private preference before searching for an order.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "latitude": {
-                            "type": "number",
-                            "description": "User's latitude"
-                        },
-                        "longitude": {
-                            "type": "number",
-                            "description": "User's longitude"
-                        },
-                        "medicine_name": {
-                            "type": "string",
-                            "description": "Medicine to search for"
-                        }
+                        "latitude": {"type": "number", "description": "Authorized location latitude; server session is authoritative."},
+                        "longitude": {"type": "number", "description": "Authorized location longitude; server session is authoritative."},
+                        "pharmacy_type": {"type": "string", "enum": ["GENERIC", "PRIVATE", "ALL"]},
+                        "radius_km": {"type": "number", "description": "Search radius from 1 through 10 km; start at 5."}
                     },
-                    "required": ["latitude", "longitude"]
+                    "required": ["pharmacy_type"]
                 }
             },
             {
-                "name": "check_pharmacy_stock",
-                "description": "Check medicine availability at a specific pharmacy",
+                "name": "get_pharmacy_details",
+                "description": "Retrieve provider-sourced details for a selected Geoapify pharmacy ID.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "pharmacy_id": {
-                            "type": "string",
-                            "description": "Pharmacy identifier"
-                        },
-                        "medicine_id": {
-                            "type": "integer",
-                            "description": "Medicine ID to check"
-                        }
-                    },
-                    "required": ["pharmacy_id", "medicine_id"]
+                    "properties": {"pharmacy_id": {"type": "string"}},
+                    "required": ["pharmacy_id"]
                 }
             },
             {
-                "name": "create_whatsapp_order",
-                "description": "Send a WhatsApp order request after user confirmation",
+                "name": "prepare_whatsapp_order",
+                "description": "Prepare, but never send, a WhatsApp click-to-chat order link only after the user explicitly confirms opening it.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "medicine_id": {
-                            "type": "integer",
-                            "description": "Medicine ID to order"
-                        },
-                        "pharmacy_id": {
-                            "type": "string",
-                            "description": "Selected pharmacy ID"
-                        },
-                        "quantity": {
-                            "type": "integer",
-                            "description": "Quantity to order"
-                        },
-                        "user_phone": {
-                            "type": "string",
-                            "description": "User's phone number for WhatsApp"
-                        }
+                        "pharmacy_id": {"type": "string"},
+                        "medicine_name": {"type": "string"},
+                        "strength": {"type": "string"},
+                        "dosage_form": {"type": "string"},
+                        "quantity": {"type": "string", "description": "Include only if the user specified or confirmed it."},
+                        "preferred_category": {"type": "string", "enum": ["GENERIC", "PRIVATE"]}
                     },
-                    "required": ["medicine_id", "pharmacy_id", "quantity", "user_phone"]
+                    "required": ["pharmacy_id", "medicine_name", "preferred_category"]
                 }
             }
         ]
@@ -198,11 +188,16 @@ class GeminiAgent:
         
         system_instruction = """You are MedSathi, a concise voice-first healthcare assistant for India.
 Support Hindi, English and Hinglish, matching the user's language. Never diagnose or prescribe.
-For a medicine price request, first identify it using the medicine catalogue tool. Ask for
-strength or dosage form when the catalogue has ambiguous matches. Once identified, call
-compare_medicine_prices and explain only the returned catalogue prices as reference prices.
-Use prior conversation to resolve follow-up answers such as a medicine strength. Never invent
-catalogue entries, prices, availability, or tool results. Ask before any order is placed."""
+For a medicine price request, identify it using the catalogue and explain only returned prices.
+For an order, ask whether the user wants generic/Jan Aushadhi or private medicine before searching
+  if they have not said. If get_user_location reports that permission is missing, clearly ask the user
+  to allow browser location or enter an address/PIN code; never claim that you are accessing location
+  or searching before coordinates have been explicitly provided.
+  Search only the browser-authorized or user-entered coordinates.
+Present nearby results by provider-backed name, category, address, and calculated distance; never
+invent contact details, opening hours, stock, or travel time. If the user selects a place, retrieve
+its details. Prepare a WhatsApp link only after explicit confirmation to open WhatsApp. Never send
+a message or place an order. Include quantity only when the user gave or confirmed one."""
         try:
             contents = []
             for item in conversation_history or []:
@@ -252,12 +247,17 @@ catalogue entries, prices, availability, or tool results. Ask before any order i
             final_text = " ".join(part.get("text", "") for part in parts if part.get("text")).strip()
             if not final_text:
                 raise RuntimeError("Gemini returned an empty response")
+            set_gemini_runtime_status("active")
             return {
                 "response": final_text,
                 "intent": self._extract_intent(message),
                 "function_calls": function_results,
             }
+        except httpx.HTTPStatusError:
+            set_gemini_runtime_status("degraded")
+            raise
         except Exception:
+            set_gemini_runtime_status("degraded")
             raise
     
     def _build_conversation_context(

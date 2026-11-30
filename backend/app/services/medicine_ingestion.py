@@ -1,7 +1,7 @@
 import csv
 import os
 from typing import List, Dict, Any
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.models.medicine import Medicine
@@ -15,6 +15,7 @@ class MedicineIngestionService:
         "id", "brand_name", "active_salt", "dosage_form",
         "private_brand_price", "jan_aushadhi_price", "dava_india_price", "category"
     ]
+    EXPECTED_RECORD_COUNT = 508
     
     def __init__(self, csv_path: str):
         self.csv_path = csv_path
@@ -76,15 +77,16 @@ class MedicineIngestionService:
         session: AsyncSession,
         records: List[Dict[str, Any]]
     ) -> IngestionReport:
-        """Ingest validated records into database."""
+        """Upsert the bundled catalogue so repeated application startup is safe."""
         successful_imports = 0
         failed_imports = 0
         duplicate_ids = []
         validation_errors = []
-        
-        # Check for existing IDs to detect duplicates
-        existing_ids_result = await session.execute(select(Medicine.id))
-        existing_ids = {row[0] for row in existing_ids_result.fetchall()}
+        source_ids = set()
+        existing_result = await session.execute(select(Medicine))
+        existing_by_id = {medicine.id: medicine for medicine in existing_result.scalars().all()}
+        price_fields = ("private_brand_price", "jan_aushadhi_price", "dava_india_price")
+        text_fields = ("brand_name", "active_salt", "dosage_form", "category")
         
         for idx, record in enumerate(records):
             is_valid, errors = self.validate_record(record, idx)
@@ -95,33 +97,39 @@ class MedicineIngestionService:
                 continue
             
             medicine_id = int(record['id'])
-            
-            # Check for duplicate ID
-            if medicine_id in existing_ids:
+            if medicine_id in source_ids:
                 duplicate_ids.append(medicine_id)
                 failed_imports += 1
-                validation_errors.append(f"Row {idx + 1}: Duplicate ID {medicine_id}")
+                validation_errors.append(f"Row {idx + 1}: Duplicate catalogue ID {medicine_id}")
                 continue
-            
-            try:
-                medicine = Medicine(
-                    id=medicine_id,
-                    brand_name=record['brand_name'].strip(),
-                    active_salt=record['active_salt'].strip(),
-                    dosage_form=record['dosage_form'].strip(),
-                    private_brand_price=float(record['private_brand_price']),
-                    jan_aushadhi_price=float(record['jan_aushadhi_price']),
-                    dava_india_price=float(record['dava_india_price']),
-                    category=record['category'].strip()
-                )
-                
+            source_ids.add(medicine_id)
+
+            values = {
+                "brand_name": record["brand_name"].strip(),
+                "active_salt": record["active_salt"].strip(),
+                "dosage_form": record["dosage_form"].strip(),
+                "private_brand_price": float(record["private_brand_price"]),
+                "jan_aushadhi_price": float(record["jan_aushadhi_price"]),
+                "dava_india_price": float(record["dava_india_price"]),
+                "category": record["category"].strip(),
+            }
+            medicine = existing_by_id.get(medicine_id)
+            if medicine is None:
+                medicine = Medicine(id=medicine_id, **values)
                 session.add(medicine)
-                existing_ids.add(medicine_id)
-                successful_imports += 1
-                
-            except Exception as e:
-                failed_imports += 1
-                validation_errors.append(f"Row {idx + 1}: Database error - {str(e)}")
+                existing_by_id[medicine_id] = medicine
+            else:
+                for field in (*text_fields, *price_fields):
+                    if getattr(medicine, field) != values[field]:
+                        setattr(medicine, field, values[field])
+            successful_imports += 1
+
+        unexpected_ids = set(existing_by_id) - source_ids
+        if unexpected_ids:
+            failed_imports += len(unexpected_ids)
+            validation_errors.append(
+                f"Database contains {len(unexpected_ids)} IDs not present in the bundled catalogue"
+            )
         
         await session.commit()
         
@@ -131,11 +139,11 @@ class MedicineIngestionService:
             failed_imports=failed_imports,
             duplicate_ids=duplicate_ids,
             validation_errors=validation_errors,
-            timestamp=datetime.utcnow().isoformat()
+            timestamp=datetime.now(timezone.utc).isoformat()
         )
     
     async def run_ingestion(self, session: AsyncSession) -> IngestionReport:
-        """Run complete ingestion process."""
+        """Validate and idempotently reconcile the database with the supplied CSV."""
         # Validate CSV structure
         is_valid, errors = self.validate_csv_structure()
         if not is_valid:
@@ -144,12 +152,23 @@ class MedicineIngestionService:
                 successful_imports=0,
                 failed_imports=0,
                 duplicate_ids=[],
-                validation_errors=[{"error": err} for err in errors],
-                timestamp=datetime.utcnow().isoformat()
+                validation_errors=errors,
+                timestamp=datetime.now(timezone.utc).isoformat()
             )
         
         # Read records
         records = self.read_csv_records()
+        if len(records) != self.EXPECTED_RECORD_COUNT:
+            return IngestionReport(
+                total_records=len(records),
+                successful_imports=0,
+                failed_imports=1,
+                duplicate_ids=[],
+                validation_errors=[
+                    f"Expected {self.EXPECTED_RECORD_COUNT} catalogue rows, found {len(records)}"
+                ],
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
         
         # Ingest to database
         report = await self.ingest_to_database(session, records)

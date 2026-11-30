@@ -3,6 +3,7 @@ import binascii
 from fastapi import APIRouter, HTTPException
 from app.schemas.voice import VoiceRequest, VoiceResponse
 from app.services.speech_service import SpeechProviderError, SpeechService
+from app.services.gemini_agent import set_gemini_runtime_status
 from app.core.config import secret_is_configured, settings
 
 router = APIRouter()
@@ -37,6 +38,12 @@ async def transcribe_audio(request: VoiceRequest):
                 language=request.language,
             )
         except SpeechProviderError as exc:
+            if exc.status_code == 429:
+                set_gemini_runtime_status("degraded")
+                raise HTTPException(
+                    status_code=429,
+                    detail="Speech recognition is temporarily at its Gemini usage limit. Please try again later.",
+                ) from exc
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Speech transcription failed ({type(exc).__name__})") from exc
@@ -67,6 +74,11 @@ async def synthesize_speech(request: VoiceRequest):
             language=request.language
         )
     except SpeechProviderError as exc:
+        if exc.status_code == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="Voice generation is temporarily at its ElevenLabs usage limit. Please read the response text and try again later.",
+            ) from exc
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     
     if audio_base64:

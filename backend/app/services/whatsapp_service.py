@@ -1,124 +1,82 @@
-from typing import Dict, Any, Optional
-import httpx
-from app.core.config import settings
-from app.schemas.medicine import MedicineDetailResponse
+import re
+from urllib.parse import urlencode
+from typing import Any, Optional
 
 
 class WhatsAppService:
-    """Service for sending WhatsApp order requests."""
-    
-    def __init__(self):
-        self.api_key = settings.WHATSAPP_API_KEY
-        self.phone_number_id = settings.WHATSAPP_PHONE_NUMBER_ID
-        self.enabled = bool(self.api_key and self.phone_number_id)
-    
-    async def send_order_request(
-        self,
-        medicine: MedicineDetailResponse,
-        pharmacy_id: str,
-        quantity: int,
-        user_phone: str
-    ) -> Dict[str, Any]:
-        """
-        Send a WhatsApp order request to the pharmacy.
-        
-        Args:
-            medicine: Medicine details
-            pharmacy_id: Selected pharmacy ID
-            quantity: Quantity to order
-            user_phone: User's phone number
-        
-        Returns:
-            Result of the order request
-        """
-        if not self.enabled:
-            # Return click-to-chat link as fallback
-            return self._generate_click_to_chat_link(
-                medicine, pharmacy_id, quantity, user_phone
-            )
-        
-        try:
-            # WhatsApp Business Cloud API
-            url = f"https://graph.facebook.com/v17.0/{self.phone_number_id}/messages"
-            
-            message = self._format_order_message(medicine, pharmacy_id, quantity)
-            
-            headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json"
-            }
-            
-            payload = {
-                "messaging_product": "whatsapp",
-                "to": user_phone,
-                "type": "text",
-                "text": {"body": message}
-            }
-            
-            async with httpx.AsyncClient() as client:
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                data = response.json()
-            
-            return {
-                "success": True,
-                "message": "WhatsApp order request sent successfully",
-                "whatsapp_message_id": data.get("messages", [{}])[0].get("id"),
-                "note": "Order request sent. Please confirm with the pharmacy directly."
-            }
-            
-        except Exception as e:
-            print(f"Error sending WhatsApp message: {e}")
-            # Fallback to click-to-chat link
-            return self._generate_click_to_chat_link(
-                medicine, pharmacy_id, quantity, user_phone
-            )
-    
-    def _format_order_message(
-        self,
-        medicine: MedicineDetailResponse,
-        pharmacy_id: str,
-        quantity: int
+    """Prepare user-reviewed WhatsApp click-to-chat requests; never send them."""
+
+    @staticmethod
+    def normalize_indian_phone(raw_phone: Optional[str]) -> Optional[str]:
+        if not raw_phone:
+            return None
+        candidates = re.findall(r"\+?\d[\d\s()./-]{7,}\d", raw_phone)
+        for candidate in candidates:
+            digits = re.sub(r"\D", "", candidate)
+            if digits.startswith("0091"):
+                digits = digits[2:]
+            if len(digits) == 11 and digits.startswith("0"):
+                digits = digits[1:]
+            if len(digits) == 10 and digits[0] in "6789":
+                return "91" + digits
+            if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
+                return digits
+        return None
+
+    @staticmethod
+    def _format_message(
+        pharmacy: dict[str, Any],
+        medicine_name: str,
+        strength: Optional[str],
+        dosage_form: Optional[str],
+        quantity: Optional[str],
     ) -> str:
-        """Format order message for WhatsApp."""
-        return (
-            f"📋 *New Medicine Order Request*\n\n"
-            f"*Medicine:* {medicine.brand_name}\n"
-            f"*Active Salt:* {medicine.active_salt}\n"
-            f"*Dosage Form:* {medicine.dosage_form}\n"
-            f"*Quantity:* {quantity}\n"
-            f"*Reference Price:* ₹{medicine.pricing.private_brand}\n\n"
-            f"Please confirm availability and final price."
-        )
-    
-    def _generate_click_to_chat_link(
+        medicine = medicine_name.strip()
+        if strength and strength.lower() not in medicine.lower():
+            medicine = f"{medicine} {strength.strip()}"
+        lines = [
+            "Namaste,",
+            "",
+            "I would like to enquire about the availability of:",
+            "",
+            f"Medicine: {medicine}",
+            f"Category: {pharmacy.get('category_label') or pharmacy.get('category')}",
+        ]
+        if dosage_form:
+            lines.append(f"Dosage form: {dosage_form.strip()}")
+        if quantity:
+            lines.append(f"Quantity: {quantity.strip()}")
+        lines.extend([
+            "",
+            "Please confirm:",
+            "1. Current availability.",
+            "2. Final price.",
+            "3. Whether home delivery is available.",
+            "",
+            "Thank you.",
+        ])
+        return "\n".join(lines)
+
+    def prepare_click_to_chat(
         self,
-        medicine: MedicineDetailResponse,
-        pharmacy_id: str,
-        quantity: int,
-        user_phone: str
-    ) -> Dict[str, Any]:
-        """
-        Generate a click-to-chat WhatsApp link as fallback.
-        
-        When WhatsApp API is not configured, provide a pre-filled message
-        that the user can send manually.
-        """
-        message = self._format_order_message(medicine, pharmacy_id, quantity)
-        encoded_message = message.replace(" ", "%20").replace("\n", "%0A")
-        
-        # Use a generic pharmacy number or the user's own number for demo
-        pharmacy_phone = user_phone  # In production, this would be the pharmacy's number
-        
-        whatsapp_link = f"https://wa.me/{pharmacy_phone}?text={encoded_message}"
-        
+        pharmacy: dict[str, Any],
+        medicine_name: str,
+        strength: Optional[str] = None,
+        dosage_form: Optional[str] = None,
+        quantity: Optional[str] = None,
+        preferred_category: str = "ALL",
+    ) -> dict[str, Any]:
+        del preferred_category  # The provider-backed pharmacy category is authoritative.
+        phone = self.normalize_indian_phone(pharmacy.get("phone"))
+        order_message = self._format_message(pharmacy, medicine_name, strength, dosage_form, quantity)
+        if not phone:
+            return {
+                "whatsapp_url": None,
+                "message": "No valid provider-supplied Indian phone number is available. Choose another pharmacy or use directions.",
+                "order_message": order_message,
+            }
         return {
-            "success": True,
-            "method": "click_to_chat",
-            "whatsapp_link": whatsapp_link,
-            "message": message,
-            "note": (
-                "WhatsApp Business API not configured. "
-                "Please click the link to send the order request manually."
-            )
+            "whatsapp_url": f"https://wa.me/{phone}?{urlencode({'text': order_message})}",
+            "message": "WhatsApp is ready with a prefilled message. Review it and press Send yourself.",
+            "order_message": order_message,
         }

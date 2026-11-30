@@ -76,5 +76,5 @@ class IngestionReport(BaseModel):
     successful_imports: int
     failed_imports: int
     duplicate_ids: list[int]
-    validation_errors: list[dict]
+    validation_errors: list[str]
     timestamp: str

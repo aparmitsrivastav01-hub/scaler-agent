@@ -11,6 +11,10 @@ from app.core.config import secret_is_configured, settings
 class SpeechProviderError(RuntimeError):
     """Provider failure with redacted diagnostic text safe for API responses."""
 
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class SpeechService:
     """Speech recognition through Gemini and speech generation through ElevenLabs."""
@@ -46,7 +50,10 @@ class SpeechService:
                 if isinstance(detail, dict):
                     detail = detail.get("message", detail)
             message = str(detail or "Provider rejected the request").replace(self.api_key, "[REDACTED]")
-            raise SpeechProviderError(f"ElevenLabs API returned HTTP {exc.status_code}: {message[:300]}") from None
+            raise SpeechProviderError(
+                f"ElevenLabs API returned HTTP {exc.status_code}: {message[:1000]}",
+                status_code=exc.status_code,
+            ) from None
         except Exception as exc:
             raise SpeechProviderError(f"ElevenLabs request failed ({type(exc).__name__})") from None
 
@@ -79,7 +86,10 @@ class SpeechService:
             except Exception:
                 detail = "Provider rejected the request"
             detail = str(detail).replace(settings.GEMINI_API_KEY, "[REDACTED]")
-            raise SpeechProviderError(f"Gemini STT returned HTTP {exc.response.status_code}: {detail[:300]}") from None
+            raise SpeechProviderError(
+                f"Gemini STT returned HTTP {exc.response.status_code}: {detail}",
+                status_code=exc.response.status_code,
+            ) from None
         except httpx.RequestError as exc:
             raise SpeechProviderError(f"Gemini STT request failed ({type(exc).__name__})") from None
         candidates = response.json().get("candidates", [])

@@ -11,8 +11,10 @@ from app.services.whatsapp_service import WhatsAppService
 class GeminiTools:
     """Tool implementations for Gemini function calling."""
     
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, user_location: Optional[Dict[str, Any]] = None, user_confirmed_order: bool = False):
         self.db = db
+        self.user_location = user_location
+        self.user_confirmed_order = user_confirmed_order
         self.search_service = MedicineSearchService()
         self.comparison_service = PriceComparisonService()
         self.info_service = MedicineInfoService()
@@ -143,61 +145,69 @@ class GeminiTools:
             "information": info
         }
     
+    async def get_user_location(self) -> Dict[str, Any]:
+        """Report whether the user explicitly authorized location for this session."""
+        if not self.user_location:
+            return {"success": False, "message": "Location permission is required before pharmacy search."}
+        # Coordinates stay in the API server and are sent only to Geoapify; Gemini
+        # needs the authorization state, not the user's precise location.
+        return {"success": True, "authorized": True}
+
     async def find_nearby_pharmacies(
         self,
-        latitude: float,
-        longitude: float,
-        medicine_name: Optional[str] = None
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        pharmacy_type: str = "ALL",
+        radius_km: float = 5,
     ) -> Dict[str, Any]:
-        """Find nearby pharmacies."""
-        pharmacies = await self.pharmacy_service.find_nearby_pharmacies(
-            latitude=latitude,
-            longitude=longitude,
-            medicine_name=medicine_name
-        )
-        
-        return {
-            "success": True,
-            "pharmacies": pharmacies,
-            "count": len(pharmacies)
-        }
-    
-    async def check_pharmacy_stock(
+        """Search only around browser-authorized or explicitly entered coordinates."""
+        if not self.user_location:
+            return {"success": False, "message": "Location permission is required before pharmacy search.", "pharmacies": []}
+        # Model-provided coordinates are intentionally ignored; the authorized
+        # request coordinates are the only location sent to Geoapify.
+        try:
+            result = await self.pharmacy_service.find_nearby_pharmacies(
+                latitude=self.user_location["latitude"],
+                longitude=self.user_location["longitude"],
+                pharmacy_type=pharmacy_type,
+                radius_km=radius_km,
+            )
+        except Exception as exc:
+            return {"success": False, "message": str(exc), "pharmacies": []}
+        return {"success": True, **result}
+
+    async def get_pharmacy_details(self, pharmacy_id: str) -> Dict[str, Any]:
+        """Retrieve details for one provider-backed place ID."""
+        try:
+            pharmacy = await self.pharmacy_service.get_pharmacy_details(pharmacy_id)
+        except Exception as exc:
+            return {"success": False, "message": str(exc)}
+        if not pharmacy:
+            return {"success": False, "message": "No provider details were found for that pharmacy."}
+        return {"success": True, "pharmacy": pharmacy}
+
+    async def prepare_whatsapp_order(
         self,
         pharmacy_id: str,
-        medicine_id: int
+        medicine_name: str,
+        preferred_category: str,
+        strength: Optional[str] = None,
+        dosage_form: Optional[str] = None,
+        quantity: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Check medicine availability at pharmacy."""
-        availability = await self.pharmacy_service.check_stock(pharmacy_id, medicine_id)
-        
-        return {
-            "success": True,
-            "pharmacy_id": pharmacy_id,
-            "medicine_id": medicine_id,
-            "availability": availability
-        }
-    
-    async def create_whatsapp_order(
-        self,
-        medicine_id: int,
-        pharmacy_id: str,
-        quantity: int,
-        user_phone: str
-    ) -> Dict[str, Any]:
-        """Create WhatsApp order request."""
-        medicine = await self.search_service.get_medicine_by_id(self.db, medicine_id)
-        
-        if not medicine:
-            return {
-                "success": False,
-                "message": f"Medicine ID {medicine_id} not found"
-            }
-        
-        result = await self.whatsapp_service.send_order_request(
-            medicine=medicine,
-            pharmacy_id=pharmacy_id,
-            quantity=quantity,
-            user_phone=user_phone
+        """Prepare a user-reviewed click-to-chat link after explicit confirmation."""
+        if not self.user_confirmed_order:
+            return {"success": False, "message": "Ask the user to confirm opening WhatsApp before preparing an order link."}
+        details = await self.get_pharmacy_details(pharmacy_id)
+        if not details.get("success"):
+            return details
+        pharmacy = details["pharmacy"]
+        expected = preferred_category.upper()
+        if expected == "GENERIC" and pharmacy["category"] == "PRIVATE":
+            return {"success": False, "message": "This provider result is not identified as a generic pharmacy."}
+        if expected == "PRIVATE" and pharmacy["category"] != "PRIVATE":
+            return {"success": False, "message": "This provider result is identified as a generic pharmacy."}
+        prepared = self.whatsapp_service.prepare_click_to_chat(
+            pharmacy, medicine_name, strength, dosage_form, quantity, expected
         )
-        
-        return result
+        return {"success": bool(prepared["whatsapp_url"]), **prepared}

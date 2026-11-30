@@ -1,55 +1,50 @@
-version: '3.8'
-
 services:
-  postgres:
-    image: postgres:15-alpine
-    container_name: medsathi-db
-    environment:
-      POSTGRES_USER: medsathi
-      POSTGRES_PASSWORD: medsathi_password
-      POSTGRES_DB: medsathi
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U medsathi"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: medsathi-backend
     environment:
-      DATABASE_URL: postgresql+asyncpg://medsathi:medsathi_password@postgres:5432/medsathi
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
-      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY}
-      GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY}
-      WHATSAPP_API_KEY: ${WHATSAPP_API_KEY}
-      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID}
+      PORT: "8000"
+      DATABASE_URL: sqlite+aiosqlite:////data/medsathi.db
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
+      ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-EXAVItQu4vr4xnSDxMaL}
+      GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      MEKO_ENABLED: ${MEKO_ENABLED:-false}
+      MEKO_API_KEY: ${MEKO_API_KEY:-}
+      MEKO_DATAPACK_ID: ${MEKO_DATAPACK_ID:-}
+      TINYFISH_ENABLED: ${TINYFISH_ENABLED:-false}
     ports:
       - "8000:8000"
-    depends_on:
-      postgres:
-        condition: service_healthy
     volumes:
-      - ./backend:/app
-    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+      - medsathi_sqlite_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
-    container_name: medsathi-frontend
+      args:
+        VITE_API_BASE_URL: /api/v1
     ports:
-      - "5173:5173"
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules
-    command: npm run dev -- --host 0.0.0.0
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
 
 volumes:
-  postgres_data:
+  medsathi_sqlite_data:

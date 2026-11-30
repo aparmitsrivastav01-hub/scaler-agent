@@ -1,6 +1,8 @@
 from pydantic import BaseModel
 from typing import Any, List, Optional
 from pydantic import Field
+from app.schemas.pharmacy import LocationCoordinates
+from app.schemas.pharmacy import PharmacyResponse
 
 
 class Message(BaseModel):
@@ -13,6 +15,9 @@ class ConversationRequest(BaseModel):
     message: str
     conversation_history: List[Message] = Field(default_factory=list)
     language: str = "hi"
+    location: Optional[LocationCoordinates] = None
+    user_confirmed_order: bool = False
+    available_pharmacies: List[PharmacyResponse] = Field(default_factory=list)
 
 
 class ConversationResponse(BaseModel):

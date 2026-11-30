@@ -1,16 +1,68 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
+import { formatDistance, type OrderDraft, type Pharmacy, type UserLocation } from './pharmacyTypes'
+
+const PharmacyMap = lazy(() => import('./PharmacyMap'))
 
 type VoiceState = 'ready' | 'listening' | 'processing' | 'speaking'
 type Language = 'hi' | 'en' | 'hi-en'
 type Message = { role: 'user' | 'assistant'; content: string }
+type PharmacyType = 'GENERIC' | 'PRIVATE' | 'ALL'
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1').replace(/\/$/, '')
+const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim()
+const API_BASE_URL = (configuredApiBaseUrl || (import.meta.env.DEV ? 'http://localhost:8000/api/v1' : '/api/v1')).replace(/\/$/, '')
 const suggestions = [
   { icon: '₹', title: 'Medicine prices', prompt: 'Paracetamol ka price batao' },
   { icon: '✚', title: 'Generic alternatives', prompt: 'Generic medicines suggest karo' },
   { icon: '⌖', title: 'Nearby pharmacies', prompt: 'Mere paas Jan Aushadhi store find karo' },
 ]
+
+function pharmacyPreference(text: string): Exclude<PharmacyType, 'ALL'> | null {
+  const lower = text.toLowerCase()
+  if (/jan\s*aushadhi|janaushadhi|pmbjk|generic|jeneric|sasti\s+generic/.test(lower)) return 'GENERIC'
+  if (/private|branded|brand\s+wali|company\s+medicine/.test(lower)) return 'PRIVATE'
+  return null
+}
+
+function orderIntent(text: string): boolean {
+  return /\b(order|buy|purchase|mangwana|mangva|kharid|khareed|lene|chahiye)\b|order\s+(?:kar|ki)|order\s+karni/i.test(text.toLowerCase())
+}
+
+function pharmacySearchIntent(text: string): boolean {
+  return /pharmacy|pharmacies|chemist|medical\s+store|medicine\s+shop|jan\s*aushadhi|janaushadhi|nearby|near\s+me|mere\s+paas|aas\s+paas|dhundh|dhundo|find\s+(?:a\s+)?(?:store|pharmacy)|store\s+find/i.test(text.toLowerCase())
+}
+
+function affirmative(text: string): boolean {
+  return /^(?:haan|han|ha|yes|yeah|yep|okay|ok|sure|bilkul|ji|theek\s+hai)[.!\s]*$/i.test(text.trim())
+}
+
+function selectedOrdinal(text: string, count: number): number | null {
+  const lower = text.toLowerCase()
+  const groups = [
+    /pehli|pahli|पहली|first|1st|number one|option one/,
+    /dusri|doosri|दूसरी|second|2nd|number two|option two/,
+    /teesri|तीसरी|third|3rd|number three|option three/,
+  ]
+  const selected = groups.findIndex((pattern) => pattern.test(lower))
+  return selected >= 0 && selected < count ? selected : null
+}
+
+function makeOrderDraft(text: string, preferred: Exclude<PharmacyType, 'ALL'>): OrderDraft {
+  const strength = text.match(/\b\d+(?:\.\d+)?\s*(?:mg|mcg|g)\b/i)?.[0]
+  const dosageForm = text.match(/\b(tablets?|tabs?|capsules?|syrup|drops?|injection|cream|gel)\b/i)?.[0]
+  const quantity = text.match(/\b\d+\s*(?:strip|strips|tablet|tablets|capsule|capsules|bottle|bottles|pack|packs)\b/i)?.[0]
+  let medicineName = text
+    .replace(/^(?:mujhe|please|i\s+want\s+to|i\s+would\s+like\s+to|can\s+you)\s+/i, '')
+    .replace(/\b(?:order\s+karni\s+hai|order\s+karna\s+hai|mangwana\s+hai|mangva\s+do|order|buy|purchase)\b.*$/i, '')
+    .replace(/\b(?:generic|jeneric|private|branded|jan\s*aushadhi|janaushadhi|pmbjk)(?:\s+wali)?\b/ig, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!medicineName) medicineName = text.trim()
+  if (strength && medicineName.toLowerCase().endsWith(strength.toLowerCase())) {
+    medicineName = medicineName.slice(0, -strength.length).trim()
+  }
+  return { medicine_name: medicineName.slice(0, 120), strength, dosage_form: dosageForm, quantity, preferred_category: preferred }
+}
 
 function MicIcon() {
   return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5M8.5 21.5h7" /></svg>
@@ -24,6 +76,17 @@ function App() {
   const [notice, setNotice] = useState('')
   const [sessionActive, setSessionActive] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [userLocation, setUserLocation] = useState<UserLocation | null>(null)
+  const [locationFallback, setLocationFallback] = useState(false)
+  const [manualAddress, setManualAddress] = useState('')
+  const [locationBusy, setLocationBusy] = useState(false)
+  const [pharmacies, setPharmacies] = useState<Pharmacy[]>([])
+  const [pharmacyStageActive, setPharmacyStageActive] = useState(false)
+  const [pharmacyType, setPharmacyType] = useState<PharmacyType>('ALL')
+  const [searchRadius, setSearchRadius] = useState(5)
+  const [selectedPharmacy, setSelectedPharmacy] = useState<Pharmacy | null>(null)
+  const [awaitingOrderConfirmation, setAwaitingOrderConfirmation] = useState(false)
+  const [whatsappUrl, setWhatsappUrl] = useState('')
   const sessionActiveRef = useRef(false)
   const historyRef = useRef<Message[]>([])
   const recorderRef = useRef<MediaRecorder | null>(null)
@@ -38,6 +101,14 @@ function App() {
   const recordingStartedRef = useRef(0)
   const generationRef = useRef(0)
   const selectedLanguageRef = useRef(selectedLanguage)
+  const userLocationRef = useRef<UserLocation | null>(null)
+  const pharmaciesRef = useRef<Pharmacy[]>([])
+  const selectedPharmacyRef = useRef<Pharmacy | null>(null)
+  const awaitingOrderConfirmationRef = useRef(false)
+  const orderDraftRef = useRef<OrderDraft | null>(null)
+  const pendingOrderTextRef = useRef('')
+  const pharmacyIntentRef = useRef(false)
+  const pendingLocationMessageRef = useRef('')
 
   useEffect(() => { selectedLanguageRef.current = selectedLanguage }, [selectedLanguage])
 
@@ -45,6 +116,40 @@ function App() {
     historyRef.current = [...historyRef.current, message]
     setMessages(historyRef.current)
   }, [])
+
+  const saveLocation = useCallback((location: UserLocation | null) => {
+    userLocationRef.current = location
+    setUserLocation(location)
+  }, [])
+
+  const savePharmacies = useCallback((items: Pharmacy[]) => {
+    pharmaciesRef.current = items
+    setPharmacies(items)
+  }, [])
+
+  const saveSelectedPharmacy = useCallback((pharmacy: Pharmacy | null) => {
+    selectedPharmacyRef.current = pharmacy
+    setSelectedPharmacy(pharmacy)
+  }, [])
+
+  const setAwaitingConfirmation = useCallback((value: boolean) => {
+    awaitingOrderConfirmationRef.current = value
+    setAwaitingOrderConfirmation(value)
+  }, [])
+
+  const requestBrowserLocation = useCallback(() => new Promise<UserLocation>((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error('This browser does not support location. Enter a nearby address or PIN code instead.'))
+      return
+    }
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => resolve({ latitude: coords.latitude, longitude: coords.longitude, source: 'browser' }),
+      (error) => reject(new Error(error.code === error.PERMISSION_DENIED
+        ? 'Location permission was denied. Enter a nearby address or PIN code to continue.'
+        : 'Your location is unavailable. Enter a nearby address or PIN code to continue.')),
+      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 0 },
+    )
+  }), [])
 
   const stopRecording = useCallback((submit: boolean) => {
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
@@ -197,6 +302,187 @@ function App() {
     }
   }, [endSession, startListening])
 
+  const sendConversation = useCallback(async (message: string, runId: number, location = userLocationRef.current) => {
+    const controller = new AbortController()
+    abortRef.current = controller
+    try {
+      const response = await fetch(`${API_BASE_URL}/conversation/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message,
+          language: selectedLanguageRef.current,
+          conversation_history: historyRef.current.slice(0, -1).map(({ role, content }) => ({ role, content })),
+          ...(location ? { location } : {}),
+          available_pharmacies: pharmaciesRef.current,
+          user_confirmed_order: false,
+        }),
+        signal: controller.signal,
+      })
+      const payload = await response.json()
+      if (!response.ok) throw new Error(payload.detail || 'The assistant could not process your request.')
+
+      for (const call of payload.function_calls || []) {
+        if (call.function === 'find_nearby_pharmacies') {
+          setPharmacyStageActive(true)
+          if (call.result?.success) {
+            const results = Array.isArray(call.result.pharmacies) ? call.result.pharmacies as Pharmacy[] : []
+            savePharmacies(results)
+            setSearchRadius(Number(call.result.search_radius_km) || 5)
+            setSelectedPharmacy(null)
+            setAwaitingConfirmation(false)
+            setWhatsappUrl('')
+          } else if (call.result?.message) setNotice(String(call.result.message))
+        }
+        if (call.function === 'get_pharmacy_details' && call.result?.success && call.result.pharmacy) {
+          const previous = pharmaciesRef.current.find((item) => item.pharmacy_id === call.result.pharmacy.pharmacy_id)
+          saveSelectedPharmacy({ ...previous, ...call.result.pharmacy, distance_meters: call.result.pharmacy.distance_meters ?? previous?.distance_meters ?? null } as Pharmacy)
+          if (orderDraftRef.current && call.result.pharmacy.phone) setAwaitingConfirmation(true)
+        }
+        if (call.function === 'prepare_whatsapp_order' && call.result?.whatsapp_url) setWhatsappUrl(call.result.whatsapp_url)
+      }
+
+      const answer = String(payload.response || '').trim()
+      if (!answer) throw new Error('The assistant returned an empty response.')
+      setLocationFallback(false)
+      pendingLocationMessageRef.current = ''
+      pushMessage({ role: 'assistant', content: answer })
+      await speak(answer, runId)
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      const message = error instanceof Error ? error.message : 'MedSathi is temporarily unavailable. Please try again later.'
+      setNotice(message)
+      pushMessage({ role: 'assistant', content: message })
+      if (sessionActiveRef.current && runId === generationRef.current) await speak(message, runId)
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null
+    }
+  }, [pushMessage, savePharmacies, saveSelectedPharmacy, setAwaitingConfirmation, speak])
+
+  const selectPharmacy = useCallback(async (item: Pharmacy, runId = generationRef.current) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/pharmacy/${encodeURIComponent(item.pharmacy_id)}`)
+      const details = await response.json()
+      if (!response.ok) throw new Error(details.detail || 'Could not verify this pharmacy with Geoapify.')
+      const pharmacy = { ...item, ...details, distance_meters: details.distance_meters ?? item.distance_meters }
+      saveSelectedPharmacy(pharmacy)
+      setWhatsappUrl('')
+      const draft = orderDraftRef.current
+      const hasPhone = Boolean(pharmacy.phone)
+      const detailText = [
+        `${pharmacy.name}, ${pharmacy.category_label}.`,
+        pharmacy.address || 'The provider did not include an address.',
+        pharmacy.distance_meters === null ? 'Distance is unavailable.' : `It is ${formatDistance(pharmacy.distance_meters)} away in a straight line.`,
+        hasPhone ? `Provider-supplied contact number: ${pharmacy.phone}.` : 'No provider-supplied phone number is available.',
+        draft && hasPhone ? 'Would you like me to open a WhatsApp order request for you?' : draft ? 'You can choose another pharmacy or open directions; this pharmacy has no usable WhatsApp number.' : '',
+      ].filter(Boolean).join(' ')
+      setAwaitingConfirmation(Boolean(draft && hasPhone))
+      pushMessage({ role: 'assistant', content: detailText })
+      if (sessionActiveRef.current) await speak(detailText, runId)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not retrieve pharmacy details.'
+      setNotice(message)
+      if (sessionActiveRef.current) {
+        pushMessage({ role: 'assistant', content: message })
+        await speak(message, runId)
+      }
+    }
+  }, [pushMessage, saveSelectedPharmacy, setAwaitingConfirmation, speak])
+
+  const prepareWhatsApp = useCallback(async (runId: number) => {
+    const selected = selectedPharmacyRef.current
+    const draft = orderDraftRef.current
+    if (!selected || !draft) return false
+    try {
+      const response = await fetch(`${API_BASE_URL}/orders/prepare-whatsapp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pharmacy_id: selected.pharmacy_id, ...draft, confirmed: true }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail || 'Could not prepare a WhatsApp request.')
+      if (!result.ready || !result.whatsapp_url) {
+        setAwaitingConfirmation(false)
+        const message = result.message || 'This pharmacy has no provider-supplied WhatsApp-compatible number. Choose another pharmacy or directions.'
+        pushMessage({ role: 'assistant', content: message })
+        await speak(message, runId)
+        return true
+      }
+      setWhatsappUrl(result.whatsapp_url)
+      setAwaitingConfirmation(false)
+      const message = 'The WhatsApp chat is ready with your order request. Review the details and press Send yourself.'
+      pushMessage({ role: 'assistant', content: message })
+      const opened = window.open(result.whatsapp_url, '_blank')
+      if (opened) opened.opener = null
+      else {
+        setNotice('Opening WhatsApp with a prefilled draft. Review the message and press Send yourself.')
+        window.location.assign(result.whatsapp_url)
+      }
+      await speak(message, runId)
+      return true
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not prepare a WhatsApp request.'
+      setNotice(message)
+      pushMessage({ role: 'assistant', content: message })
+      await speak(message, runId)
+      return true
+    }
+  }, [pushMessage, setAwaitingConfirmation, speak])
+
+  const searchAtRadius = useCallback(async (radiusKm: number) => {
+    const location = userLocationRef.current
+    if (!location) return
+    setLocationBusy(true)
+    try {
+      const response = await fetch(`${API_BASE_URL}/location/nearby`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...location, pharmacy_type: pharmacyType, radius_km: radiusKm }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not search nearby pharmacies.')
+      savePharmacies(data.pharmacies || [])
+      setSearchRadius(data.search_radius_km || radiusKm)
+      setNotice(data.pharmacies?.length ? '' : 'No matching pharmacies were found in this area. Try another location or category.')
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not search nearby pharmacies.')
+    } finally {
+      setLocationBusy(false)
+    }
+  }, [pharmacyType, savePharmacies])
+
+  const submitManualLocation = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (manualAddress.trim().length < 3) return
+    setLocationBusy(true)
+    setNotice('')
+    try {
+      const response = await fetch(`${API_BASE_URL}/location/geocode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: manualAddress.trim() }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail || 'Could not find that address. Try a nearby landmark or PIN code.')
+      const location: UserLocation = {
+        latitude: result.latitude,
+        longitude: result.longitude,
+        source: 'manual',
+        formatted_address: result.formatted_address,
+      }
+      saveLocation(location)
+      setLocationFallback(false)
+      setManualAddress('')
+      const pending = pendingLocationMessageRef.current
+      if (pending) await sendConversation(pending, generationRef.current, location)
+      else setNotice(`Using ${location.formatted_address}`)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not look up that address.')
+    } finally {
+      setLocationBusy(false)
+    }
+  }
+
   const processAudio = useCallback(async (blob: Blob, mimeType: string, runId: number) => {
     if (blob.size < 1000) {
       if (sessionActiveRef.current && runId === generationRef.current) {
@@ -229,24 +515,58 @@ function App() {
         return
       }
 
-      const priorHistory = historyRef.current.slice(0, -1)
-      if (priorHistory.at(-1)?.role === 'user') priorHistory.pop()
-      const chatResponse = await fetch(`${API_BASE_URL}/conversation/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: recognized,
-          language: selectedLanguageRef.current,
-          conversation_history: priorHistory.map(({ role, content }) => ({ role, content })),
-        }),
-        signal: controller.signal,
-      })
-      const chatPayload = await chatResponse.json()
-      if (!chatResponse.ok) throw new Error(chatPayload.detail || 'The assistant could not process your request.')
-      const answer = String(chatPayload.response || '').trim()
-      if (!answer) throw new Error('The assistant returned an empty response.')
-      pushMessage({ role: 'assistant', content: answer })
-      await speak(answer, runId)
+      if (awaitingOrderConfirmationRef.current && affirmative(recognized)) {
+        await prepareWhatsApp(runId)
+        return
+      }
+      if (awaitingOrderConfirmationRef.current && /^(?:no|nope|nah|nahi|mat|not now)[.!\s]*$/i.test(recognized.trim())) {
+        setAwaitingConfirmation(false)
+        const response = 'The WhatsApp request was not prepared. You can choose another pharmacy or open directions.'
+        pushMessage({ role: 'assistant', content: response })
+        await speak(response, runId)
+        return
+      }
+      const ordinal = selectedOrdinal(recognized, pharmaciesRef.current.length)
+      if (ordinal !== null && pharmaciesRef.current[ordinal]) {
+        await selectPharmacy(pharmaciesRef.current[ordinal], runId)
+        return
+      }
+
+      const preference = pharmacyPreference(recognized)
+      const isOrder = orderIntent(recognized)
+      const directSearch = pharmacySearchIntent(recognized) && !isOrder
+      if (isOrder) {
+        pharmacyIntentRef.current = true
+        pendingOrderTextRef.current = recognized
+      }
+      if (directSearch) pharmacyIntentRef.current = true
+      if (preference) {
+        setPharmacyType(preference)
+        if (isOrder && !pendingOrderTextRef.current) pendingOrderTextRef.current = recognized
+        if (pharmacyIntentRef.current && pendingOrderTextRef.current) {
+          orderDraftRef.current = makeOrderDraft(pendingOrderTextRef.current, preference)
+        }
+      }
+
+      const needsLocation = (isOrder && Boolean(preference))
+        || (pharmacyIntentRef.current && Boolean(preference) && !isOrder && !directSearch)
+        || directSearch
+      let location = userLocationRef.current
+      if (needsLocation) setPharmacyStageActive(true)
+      if (needsLocation && !location) {
+        try {
+          location = await requestBrowserLocation()
+          saveLocation(location)
+          setLocationFallback(false)
+        } catch (error) {
+          pendingLocationMessageRef.current = recognized
+          setLocationFallback(true)
+          setNotice(error instanceof Error ? error.message : 'Location is unavailable. Enter a nearby address or PIN code to continue.')
+          await startListening()
+          return
+        }
+      }
+      await sendConversation(recognized, runId, location)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return
       setNotice(error instanceof Error ? error.message : 'The voice request failed. Please try again.')
@@ -254,7 +574,7 @@ function App() {
     } finally {
       if (abortRef.current === controller) abortRef.current = null
     }
-  }, [pushMessage, speak, startListening])
+  }, [prepareWhatsApp, pushMessage, requestBrowserLocation, saveLocation, selectPharmacy, sendConversation, setAwaitingConfirmation, setPharmacyType, speak, startListening])
 
   useEffect(() => { processAudioRef.current = processAudio }, [processAudio])
 
@@ -274,6 +594,17 @@ function App() {
     setMessages([])
     setTranscript('')
     setNotice('')
+    saveLocation(null)
+    savePharmacies([])
+    setPharmacyStageActive(false)
+    saveSelectedPharmacy(null)
+    orderDraftRef.current = null
+    pendingOrderTextRef.current = ''
+    pharmacyIntentRef.current = false
+    pendingLocationMessageRef.current = ''
+    setLocationFallback(false)
+    setAwaitingConfirmation(false)
+    setWhatsappUrl('')
     generationRef.current += 1
     sessionActiveRef.current = true
     setSessionActive(true)
@@ -350,10 +681,33 @@ function App() {
             {notice && <p className="voice-notice" role="alert">{notice}</p>}
           </section>
 
+          {locationFallback && <section className="location-fallback" aria-labelledby="manual-location-title">
+            <div className="pharmacy-section-heading"><span className="pharmacy-heading-icon">⌖</span><div><strong id="manual-location-title">Share a nearby location</strong><small>Browser location wasn’t available. Enter an address, landmark or PIN code instead.</small></div></div>
+            <form className="manual-location-form" onSubmit={submitManualLocation}>
+              <label htmlFor="manual-location">Nearby address or PIN code</label>
+              <div className="manual-location-controls"><input id="manual-location" value={manualAddress} onChange={(event) => setManualAddress(event.target.value)} placeholder="e.g. Connaught Place, New Delhi" autoComplete="street-address" /><button type="submit" disabled={locationBusy || manualAddress.trim().length < 3}>{locationBusy ? 'Looking…' : 'Use this location'}</button></div>
+              <small>We’ll use the location only after you submit it. It is not saved to your profile.</small>
+            </form>
+          </section>}
+
           <section className="suggestions">
             <div className="section-heading"><span>NOT SURE WHERE TO START?</span><small>TRY ASKING</small></div>
             <div className="suggestion-list">{suggestions.map((item) => <div className="suggestion-card" key={item.title}><span className="suggestion-icon">{item.icon}</span><span className="suggestion-text"><strong>{item.title}</strong><small>{item.prompt}</small></span><span className="suggestion-arrow">↗</span></div>)}</div>
           </section>
+
+          {pharmacyStageActive && <section className="pharmacy-discovery" aria-labelledby="pharmacy-results-title">
+            <div className="pharmacy-section-heading"><span className="pharmacy-heading-icon">⌖</span><div><strong id="pharmacy-results-title">Nearby pharmacies</strong><small>{userLocation?.formatted_address || (userLocation?.source === 'browser' ? 'Using your browser-shared location' : 'Waiting for a permitted location')}</small></div></div>
+            {userLocation && <div className="pharmacy-map-toolbar"><span>{pharmacies.length ? `${pharmacies.length} provider result${pharmacies.length === 1 ? '' : 's'} · within ${searchRadius} km` : 'Results are shown only when Geoapify returns them.'}</span><div><button type="button" onClick={() => void searchAtRadius(5)} disabled={locationBusy}>{locationBusy ? 'Searching…' : '5 km'}</button><button type="button" onClick={() => void searchAtRadius(10)} disabled={locationBusy}>{locationBusy ? 'Searching…' : '10 km'}</button></div></div>}
+            {userLocation && pharmacies.length > 0 && <Suspense fallback={<div className="pharmacy-map-loading">Loading map…</div>}><PharmacyMap location={userLocation} pharmacies={pharmacies} selectedId={selectedPharmacy?.pharmacy_id} onSelect={(pharmacy) => void selectPharmacy(pharmacy)} /></Suspense>}
+            {pharmacies.length > 0 ? <div className="pharmacy-results-list">{pharmacies.map((pharmacy, index) => <article className={`pharmacy-result ${selectedPharmacy?.pharmacy_id === pharmacy.pharmacy_id ? 'selected' : ''}`} key={pharmacy.pharmacy_id}>
+              <button className="pharmacy-result-main" type="button" onClick={() => void selectPharmacy(pharmacy)}><span className={`pharmacy-number ${pharmacy.category === 'PRIVATE' ? 'private' : 'generic'}`}>{index + 1}</span><span><strong>{pharmacy.name}</strong><small>{pharmacy.category_label} · {formatDistance(pharmacy.distance_meters)}</small><small>{pharmacy.address || 'Address not provided by the map provider'}</small></span></button>
+              <div className="pharmacy-result-actions"><button type="button" onClick={() => void selectPharmacy(pharmacy)}>Details</button><a href={pharmacy.directions_url} target="_blank" rel="noreferrer">Directions</a>{pharmacy.phone && <a href={`tel:${pharmacy.phone.replace(/[^\d+]/g, '')}`}>Call</a>}</div>
+            </article>)}</div> : userLocation && <div className="pharmacy-empty-state">No provider results are loaded yet. Try another search radius or location.</div>}
+            {selectedPharmacy && <article className="selected-pharmacy-card" aria-live="polite">
+              <div><span className={`pharmacy-type-pill ${selectedPharmacy.category === 'PRIVATE' ? 'private' : 'generic'}`}>{selectedPharmacy.category_label}</span><h3>{selectedPharmacy.name}</h3><p>{selectedPharmacy.address || 'Address not provided by the map provider'}</p><p>{formatDistance(selectedPharmacy.distance_meters)} · {selectedPharmacy.source}</p>{selectedPharmacy.phone ? <p>Provider-supplied phone: {selectedPharmacy.phone}</p> : <p>No provider-supplied phone number. You can still view directions.</p>}</div>
+              <div className="selected-pharmacy-actions"><a className="secondary-action" href={selectedPharmacy.directions_url} target="_blank" rel="noreferrer">Open directions</a>{selectedPharmacy.phone && <a className="secondary-action" href={`tel:${selectedPharmacy.phone.replace(/[^\d+]/g, '')}`}>Call pharmacy</a>}{awaitingOrderConfirmation && <small>Say “haan” to prepare the WhatsApp request. No message is sent automatically.</small>}{whatsappUrl && <a className="whatsapp-action" href={whatsappUrl} target="_blank" rel="noreferrer">Open WhatsApp</a>}</div>
+            </article>}
+          </section>}
 
           <section className="conversation">
             <div className="conversation-title"><span>Conversation</span><span className={`session-pill ${sessionActive ? 'active' : ''}`}><i />{sessionActive ? 'VOICE SESSION ACTIVE' : messages.length ? 'SESSION COMPLETE' : 'NEW SESSION'}</span></div>
